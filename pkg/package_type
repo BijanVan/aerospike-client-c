@@ -108,6 +108,11 @@ function CreatePackage {
     cp -p $baseDir/target/$trgName/lib/libaerospike.* $topDir/lib
     rm $topDir/lib/libaerospike.a
     chmod g-w,o-w $topDir/lib/libaerospike.*
+    if [ -d "$baseDir/target/$trgName/lib/mod-wasm" ]
+    then
+      cp -pr "$baseDir/target/$trgName/lib/mod-wasm" "$topDir/lib/mod-wasm"
+      chmod -R g-w,o-w "$topDir/lib/mod-wasm"
+    fi
   fi
 }
 
@@ -119,6 +124,13 @@ el|fc|am)
   CreatePackage usr opt $os
   rpmrev=`echo $rev | sed 's/-/_/g'`
   sed -e "s/@EVENTNAME@/$eventName/g" -e "s/@EVENTDESC@/$eventDesc/g" -e "s/@VERSION@/$rpmrev/g" -e "s/@ARCH@/$arch/g" < rpm/client$pkgSuffix.spec > $stageDir/rpm.spec
+  if [ -d "$buildDir/usr/lib/mod-wasm" ]
+  then
+    sed -i 's|^/usr/lib/libaerospike\.so$|/usr/lib/libaerospike.so\n/usr/lib/mod-wasm|' $stageDir/rpm.spec
+  elif [ "$pkgType" = "devel" ] && [ -d "$baseDir/target/$os/lib/mod-wasm" ]
+  then
+    sed -i "s|^Vendor:.*|&\nRequires: aerospike-client-c$eventName = $rpmrev|" $stageDir/rpm.spec
+  fi
   rpmbuild -bb -vv --noclean --define "dist .$platform" --define "_topdir $stageDir" --buildroot $buildDir $stageDir/rpm.spec
   mv $stageDir/RPMS/$arch/aerospike-client-c$eventName$pkgSuffix-$rpmrev*.rpm $targetDir
   rm $stageDir/rpm.spec
@@ -137,7 +149,12 @@ de|ub)
   then
     debRev="$rev-1"
   fi
-  sed -e "s/@EVENTNAME@/$eventName/g" -e "s/@EVENTDESC@/$eventDesc/g" -e "s/@VERSION@/$debRev/g" -e "s/@ARCH@/$arch/g" < deb/client$pkgSuffix.spec > $buildDir/DEBIAN/control
+  sed -e "s/@EVENTNAME@/$eventName/g" -e "s/@EVENTDESC@/$eventDesc/g" -e "s/@VERSION@/$debRev/g" -e "s/@ARCH@/$arch/g" < deb/client$pkgSuffix.spec > $stageDir/deb.control
+  if [ "$pkgType" = "devel" ] && [ -d "$baseDir/target/$os/lib/mod-wasm" ]
+  then
+    printf 'Depends: aerospike-client-c%s (= %s)\n' "$eventName" "$debRev" >> $stageDir/deb.control
+  fi
+  mv $stageDir/deb.control $buildDir/DEBIAN/control
   if [ "$isGaRelease" = "1" ]
   then
     fakeroot dpkg-deb --build $buildDir $targetDir/aerospike-client-c$eventName$pkgSuffix"_"$debRev$platform"_"$arch.deb

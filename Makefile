@@ -7,8 +7,13 @@ include project/settings.mk
 COMMON := $(abspath modules/common)
 LUAMOD := $(abspath modules/lua)
 MOD_LUA	:= $(abspath modules/mod-lua)
+MOD_WASM ?= $(abspath ../aerospike-server/modules/mod-wasm)
+USE_WASM ?= $(if $(and $(filter Linux,$(OS)),$(wildcard $(MOD_WASM)/c_api/inc/mod_wasm_runtime.h)),1,0)
 MODULES	:= COMMON
 MODULES += MOD_LUA
+ifeq ($(USE_WASM),1)
+  MODULES += MOD_WASM
+endif
 
 # Override optimizations via: make O=n
 O = 3
@@ -95,6 +100,24 @@ INC_PATH += $(COMMON)/$(SOURCE_INCL)
 INC_PATH += $(MOD_LUA)/$(SOURCE_INCL)
 INC_PATH += $(LUAMOD)
 
+USE_WASM_FLAG := $(TARGET_OBJ)/use_wasm.flag
+LIB_EXTRA_DEPS := $(USE_WASM_FLAG)
+
+ifeq ($(USE_WASM),1)
+  CC_FLAGS += -DAS_USE_WASM
+  INC_PATH += $(MOD_WASM)/c_api/inc
+  MOD_WASM_BUILD_DIR := $(MOD_WASM)/build/default
+  MOD_WASM_ARCHIVE := $(MOD_WASM_BUILD_DIR)/lib/libmod_wasm.a
+  MOD_WASM_ENV_LIB := $(MOD_WASM)/.pixi/envs/default/lib
+  MOD_WASM_STAGE_LIB := $(TARGET_LIB)/mod-wasm
+  MOD_WASM_OBJ_DIR := $(TARGET_OBJ)/mod_wasm
+  MOD_WASM_STAMP := $(TARGET_OBJ)/mod_wasm.stamp
+  LIB_EXTRA_DEPS += $(MOD_WASM_STAMP)
+  MOD_WASM_SO_LDFLAGS := -L$(MOD_WASM_STAGE_LIB) -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/mod-wasm' -lwasmtime -lstdc++
+else
+  MOD_WASM_SO_LDFLAGS :=
+endif
+
 ###############################################################################
 ##  OBJECTS                                                                  ##
 ###############################################################################
@@ -174,6 +197,7 @@ AEROSPIKE += as_txn_monitor.o
 AEROSPIKE += as_udf.o
 AEROSPIKE += as_vector_value.o
 AEROSPIKE += as_version.o
+AEROSPIKE += mod_wasm.o
 AEROSPIKE += version.o
 
 OBJECTS := 
@@ -183,6 +207,9 @@ DEPS =
 DEPS += $(COMMON)/$(TARGET_OBJ)/common/aerospike/*.o
 DEPS += $(COMMON)/$(TARGET_OBJ)/common/citrusleaf/*.o
 DEPS += $(MOD_LUA)/$(TARGET_OBJ)/*.o
+ifeq ($(USE_WASM),1)
+  DEPS += $(MOD_WASM_OBJ_DIR)/*.o
+endif
 
 LUA_OBJECTS = $(filter-out $(LUAMOD)/lua.o, $(shell ls $(LUAMOD)/*.o))
 
@@ -203,6 +230,7 @@ EXCLUDE-HEADERS = $(SOURCE_INCL)/aerospike/as_metrics_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_aws_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_config_internal.h
 EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/as_lookup_internal.h
+EXCLUDE-HEADERS += $(SOURCE_INCL)/aerospike/mod_wasm_internal.h
 
 AEROSPIKE-HEADERS := $(filter-out $(EXCLUDE-HEADERS), $(wildcard $(SOURCE_INCL)/aerospike/*.h))
 
@@ -269,13 +297,25 @@ tags etags:
 ##  BUILD TARGETS                                                            ##
 ###############################################################################
 
+.PHONY: FORCE_USE_WASM_FLAG
+$(USE_WASM_FLAG): FORCE_USE_WASM_FLAG
+	@mkdir -p $(@D)
+	@printf 'USE_WASM=%s\n' '$(USE_WASM)' > $@.tmp
+	@if [ -f $@ ] && cmp -s $@ $@.tmp; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+ifeq ($(USE_WASM),0)
+	@rm -rf $(TARGET_LIB)/mod-wasm $(TARGET_OBJ)/mod_wasm $(TARGET_OBJ)/mod_wasm.stamp
+endif
+
+$(TARGET_OBJ)/aerospike/mod_wasm.o: $(USE_WASM_FLAG) $(if $(filter 1,$(USE_WASM)),$(MOD_WASM)/c_api/inc/mod_wasm_runtime.h)
+
 $(TARGET_OBJ)/aerospike/%.o: $(SOURCE_MAIN)/aerospike/%.c
 	$(object)
 
-$(TARGET_LIB)/libaerospike.$(DYNAMIC_SUFFIX): $(OBJECTS) | modules
-	$(library) $(DEPS) $(LUA_OBJECTS)
+$(TARGET_LIB)/libaerospike.$(DYNAMIC_SUFFIX): $(OBJECTS) $(LIB_EXTRA_DEPS) | modules
+	$(library) $(DEPS) $(LUA_OBJECTS) $(MOD_WASM_SO_LDFLAGS)
 
-$(TARGET_LIB)/libaerospike.a: $(OBJECTS) | modules
+$(TARGET_LIB)/libaerospike.a: $(OBJECTS) $(LIB_EXTRA_DEPS) | modules
+	@rm -f $@
 	$(archive) $(DEPS) $(LUA_OBJECTS)
 
 $(TARGET_INCL)/aerospike/%.h: $(SOURCE_INCL)/aerospike/%.h

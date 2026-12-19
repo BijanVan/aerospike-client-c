@@ -37,11 +37,25 @@ typedef struct as_udf_file_ptr_s {
 	char* type;
 } as_udf_file_ptr;
 
-char* as_udf_type_str[] = {"LUA", 0};
+char* as_udf_type_str[] = {"LUA", "WASM", 0};
 
 //---------------------------------
 // Functions
 //---------------------------------
+
+static as_udf_type
+as_udf_parse_type(const char* type_str, size_t len, as_udf_type fallback)
+{
+	if (type_str != NULL) {
+		if (len == 4 && strncmp(type_str, "WASM", 4) == 0) {
+			return AS_UDF_TYPE_WASM;
+		}
+		if (len == 3 && strncmp(type_str, "LUA", 3) == 0) {
+			return AS_UDF_TYPE_LUA;
+		}
+	}
+	return fallback;
+}
 
 static void
 as_udf_parse_file(const char* token, char* p, as_udf_file_ptr* ptr)
@@ -151,7 +165,9 @@ aerospike_udf_list(
 			file->hash[0] = 0;
 		}
 		
-		file->type = AS_UDF_TYPE_LUA;
+		file->type = ptr->type
+			? as_udf_parse_type(ptr->type, strlen(ptr->type), AS_UDF_TYPE_LUA)
+			: AS_UDF_TYPE_LUA;
 		file->content._free = false;
 		file->content.size = 0;
 		file->content.capacity = 0;
@@ -190,7 +206,7 @@ aerospike_udf_get(
 		return status;
 	}
 	
-	// response := <command>\tgen=<string>;type=<string>;content=<string>;
+	// response := <command>\t[gen=<string>;]type=<string>;content=<string>;
 	char* p = strchr(response, '\t');
 	
 	if (!p) {
@@ -200,8 +216,9 @@ aerospike_udf_get(
 		return AEROSPIKE_ERR_PARAM;
 	}
 	p++;
-	
-	p = strstr(p, "content=");
+
+	char* body = p;
+	p = strstr(body, "content=");
 	
 	if (!p) {
 		as_error_update(err, AEROSPIKE_ERR_PARAM, "Invalid udf-get response: %s", response);
@@ -209,11 +226,30 @@ aerospike_udf_get(
 		as_string_destroy(&filename_string);
 		return AEROSPIKE_ERR_PARAM;
 	}
+
+	as_udf_type parsed_type = (type == AS_UDF_TYPE_WASM) ? AS_UDF_TYPE_WASM : AS_UDF_TYPE_LUA;
+	char* field = body;
+
+	while (field < p) {
+		char* sep = memchr(field, ';', (size_t)(p - field));
+		char* field_end = sep ? sep : p;
+
+		if ((size_t)(field_end - field) >= 5 && strncmp(field, "type=", 5) == 0) {
+			parsed_type = as_udf_parse_type(field + 5, (size_t)(field_end - (field + 5)), parsed_type);
+			break;
+		}
+
+		if (! sep) {
+			break;
+		}
+		field = sep + 1;
+	}
+
 	p += 8;
 	
 	as_strncpy(file->name, filebase, AS_UDF_FILE_NAME_SIZE);
 	as_string_destroy(&filename_string);
-	file->type = AS_UDF_TYPE_LUA;
+	file->type = parsed_type;
 
 	char* content = p;
 	while (*p) {
@@ -225,8 +261,13 @@ aerospike_udf_get(
 	}
 	
 	uint32_t len = (uint32_t)(p - content);
-	uint32_t size;
-	cf_b64_validate_and_decode_in_place((uint8_t*)content, len, &size);
+	uint32_t size = 0;
+
+	if (! cf_b64_validate_and_decode_in_place((uint8_t*)content, len, &size)) {
+		as_error_update(err, AEROSPIKE_ERR_PARAM, "Invalid base64 content in udf-get response");
+		cf_free(response);
+		return AEROSPIKE_ERR_PARAM;
+	}
 
 	// Update file hash
 	unsigned char hash[CF_SHA_DIGEST_LENGTH];
@@ -266,7 +307,7 @@ aerospike_udf_put(
 	const char* filename, as_udf_type type, as_bytes* content
 	)
 {
-	if (type != AS_UDF_TYPE_LUA) {
+	if (type != AS_UDF_TYPE_LUA && type != AS_UDF_TYPE_WASM) {
 		return as_error_update(err, AEROSPIKE_ERR_PARAM, "Invalid udf type: %d", type);
 	}
 	

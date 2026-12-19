@@ -106,6 +106,11 @@ endif
 
 LD_FLAGS += -lssl -lcrypto -lpthread -lyaml -lm -lz $(LINK_SUFFIX)
 
+MOD_WASM_STAGE_LIB := $(AEROSPIKE)/target/$(PLATFORM)/lib/mod-wasm
+ifneq ($(wildcard $(MOD_WASM_STAGE_LIB)/libwasmtime.so),)
+  LD_FLAGS += -L$(MOD_WASM_STAGE_LIB) -Wl,--disable-new-dtags,-rpath,$(abspath $(MOD_WASM_STAGE_LIB)) -lwasmtime -lstdc++
+endif
+
 CC = cc
 
 ###############################################################################

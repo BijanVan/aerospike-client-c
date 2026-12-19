@@ -26,6 +26,8 @@
 #include <aerospike/as_tls.h>
 #include <aerospike/mod_lua.h>
 #include <aerospike/mod_lua_config.h>
+#include <aerospike/mod_wasm.h>
+#include <aerospike/mod_wasm_internal.h>
 #include <citrusleaf/alloc.h>
 #include <citrusleaf/cf_clock.h>
 #include <pthread.h>
@@ -40,6 +42,7 @@ pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 extern uint32_t as_event_loop_capacity;
 extern bool as_event_single_thread;
 static bool lua_initialized = false;
+static bool wasm_initialized = false;
 
 #if defined(_MSC_VER) || defined(AS_USE_LIBEVENT)
 static bool library_initialized = false;
@@ -161,11 +164,8 @@ aerospike_new(as_config* config)
 	return aerospike_defaults(as, true, config);
 }
 
-/**
- * Initialize global lua configuration.
- */
-void
-aerospike_init_lua(as_config_lua* config)
+static void
+aerospike_init_lua_locked(as_config_lua* config)
 {
     mod_lua_config lua = {
         .server_mode    = false,
@@ -175,7 +175,37 @@ aerospike_init_lua(as_config_lua* config)
     as_strncpy(lua.user_path, config->user_path, sizeof(lua.user_path));
     
     as_module_configure(&mod_lua, &lua);
+	mod_wasm_client_set_lua_fallback_path(config->user_path);
 	lua_initialized = true;
+}
+
+static void
+aerospike_init_wasm_locked(as_config_wasm* config)
+{
+	as_module_configure(&mod_wasm, config);
+	wasm_initialized = true;
+}
+
+/**
+ * Initialize global lua configuration.
+ */
+void
+aerospike_init_lua(as_config_lua* config)
+{
+	pthread_mutex_lock(&init_lock);
+	aerospike_init_lua_locked(config);
+	pthread_mutex_unlock(&init_lock);
+}
+
+/**
+ * Initialize global WebAssembly module configuration.
+ */
+void
+aerospike_init_wasm(as_config_wasm* config)
+{
+	pthread_mutex_lock(&init_lock);
+	aerospike_init_wasm_locked(config);
+	pthread_mutex_unlock(&init_lock);
 }
 
 /**
@@ -315,10 +345,17 @@ aerospike_connect(aerospike* as, as_error* err)
 	}
 	
 #if !defined USE_XDR
-	// Only change global lua configuration once.
+	// Only change global lua/wasm configuration once on first connect.
+	pthread_mutex_lock(&init_lock);
 	if (!lua_initialized) {
-		aerospike_init_lua(&as->config.lua);
+		aerospike_init_lua_locked(&as->config.lua);
 	}
+	if (!wasm_initialized) {
+		as_config_wasm wasm_defaults;
+		as_config_wasm_init(&wasm_defaults);
+		aerospike_init_wasm_locked(&wasm_defaults);
+	}
+	pthread_mutex_unlock(&init_lock);
 #endif
 
 	// Plugin registrations stay fixed while the cluster may invoke them, starting with the seed

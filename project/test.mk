@@ -104,6 +104,10 @@ endif
 
 TEST_LDFLAGS += -lssl -lcrypto -lpthread -lyaml -lm -lz $(LINK_SUFFIX)
 
+ifeq ($(USE_WASM),1)
+  TEST_LDFLAGS += -L$(MOD_WASM_STAGE_LIB) -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/../lib/mod-wasm' -lwasmtime -lstdc++
+endif
+
 AS_HOST := 127.0.0.1
 AS_PORT := 3000
 AS_ARGS := -h $(AS_HOST) -p $(AS_PORT)
@@ -161,6 +165,13 @@ l5-driver-test: $(TARGET_TEST)/l5_driver_test
 discovery-translate-test: $(TARGET_TEST)/discovery_translate_test
 	$(TARGET_TEST)/discovery_translate_test
 
+.PHONY: wasm-client-test
+wasm-client-test: $(TARGET_TEST)/wasm_client_test
+	$(TARGET_TEST)/wasm_client_test
+
+.PHONY: wasm-e2e-test
+wasm-e2e-test: $(TARGET_TEST)/wasm_e2e_test
+
 # Client tests for the aerospike-client-conformance topologies, built against installed headers
 # only like the L5 driver: l2_run is the l2-proxy L2_RUN, discovery_env the envs/ client. The
 # harnesses run them, so neither target does. EVENT_LIB must be the one libaerospike.a was built
@@ -208,6 +219,19 @@ $(TARGET_TEST)/l5_driver_test: $(SOURCE_TEST)/l5_driver/l5_driver_test.c $(SOURC
 $(TARGET_TEST)/discovery_translate_test: $(SOURCE_TEST)/discovery_translate/discovery_translate_test.c $(SOURCE_TEST)/test.c $(TARGET_LIB)/libaerospike.a | build prepare
 	@mkdir -p $(dir $@)
 	$(CC) $(CC_FLAGS) -I$(TARGET_INCL) -I$(SOURCE_TEST) -o $@ $< $(SOURCE_TEST)/test.c $(TARGET_LIB)/libaerospike.a $(TEST_LDFLAGS)
+
+WASM_TEST_DEFS :=
+ifeq ($(USE_WASM),1)
+  WASM_TEST_DEFS += -DSTREAM_UDF_GUEST_WASM_PATH=\"$(MOD_WASM_BUILD_DIR)/guest/bin/stream_udf_guest.wasm\"
+endif
+
+$(TARGET_TEST)/wasm_client_test: $(SOURCE_TEST)/wasm_client/wasm_client_test.c $(SOURCE_TEST)/test.c $(TARGET_LIB)/libaerospike.a | build prepare
+	@mkdir -p $(dir $@)
+	$(CC) $(CC_FLAGS) $(WASM_TEST_DEFS) -I$(TARGET_INCL) -I$(SOURCE_TEST) -o $@ $< $(SOURCE_TEST)/test.c $(TARGET_LIB)/libaerospike.a $(TEST_LDFLAGS)
+
+$(TARGET_TEST)/wasm_e2e_test: $(SOURCE_TEST)/wasm_client/wasm_e2e_test.c $(TARGET_LIB)/libaerospike.a | build prepare
+	@mkdir -p $(dir $@)
+	$(CC) $(CC_FLAGS) -I$(TARGET_INCL) -o $@ $< $(TARGET_LIB)/libaerospike.a $(TEST_LDFLAGS)
 
 LIVE_SOURCE = $(SOURCE_TEST)/l2_run/live.c $(SOURCE_TEST)/test.c
 

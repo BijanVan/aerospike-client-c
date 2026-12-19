@@ -36,14 +36,17 @@ extern "C" {
  * Default path to the user UDF files.
  */
 #define AS_CONFIG_LUA_USER_PATH "/opt/aerospike/client/usr/udf/lua"
+#define AS_CONFIG_WASM_USER_PATH "/opt/aerospike/client/usr/udf/wasm"
 #endif
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #define AS_CONFIG_LUA_USER_PATH "/usr/local/aerospike/client/usr/udf/lua"
+#define AS_CONFIG_WASM_USER_PATH "/usr/local/aerospike/client/usr/udf/wasm"
 #endif
 
 #if defined(_MSC_VER)
 #define AS_CONFIG_LUA_USER_PATH "C:/aerospike/client/usr/udf/lua"
+#define AS_CONFIG_WASM_USER_PATH "C:/aerospike/client/usr/udf/wasm"
 #endif
 
 /**
@@ -219,6 +222,58 @@ typedef struct as_config_lua_s {
 	char user_path[AS_CONFIG_PATH_MAX_SIZE];
 
 } as_config_lua;
+
+/**
+ * WebAssembly module config
+ *
+ * @relates as_config
+ */
+typedef struct as_config_wasm_s {
+
+	/**
+	 * Enable caching of compiled WASM modules in the client application.
+	 * Default: true.
+	 */
+	bool cache_enabled;
+
+	/**
+	 * Directory containing user's .wasm UDF files.
+	 * Empty string falls back to AS_CONFIG_WASM_USER_PATH and lua.user_path.
+	 */
+	char user_path[AS_CONFIG_PATH_MAX_SIZE];
+
+	/**
+	 * Maximum accepted .wasm module size in bytes (0 uses runtime default).
+	 */
+	size_t max_module_bytes;
+
+	/**
+	 * Per-slot linear memory ceiling in bytes (0 uses runtime default).
+	 */
+	size_t slot_memory_limit;
+
+	/**
+	 * Total linear memory budget across all live slots in bytes (0 disables cap).
+	 */
+	size_t memory_budget;
+
+	/**
+	 * Maximum registered WASM modules (0 uses runtime default).
+	 */
+	size_t max_modules;
+
+	/**
+	 * Epoch preemption ticker interval in milliseconds (0 uses runtime default).
+	 */
+	uint32_t tick_ms;
+
+	/**
+	 * Default client stream call timeout in milliseconds when query total_timeout is 0
+	 * (0 uses client default of 30000 ms).
+	 */
+	uint32_t call_timeout_ms;
+
+} as_config_wasm;
 
 /**
  * TLS module config
@@ -1559,6 +1614,18 @@ as_config_lua_init(as_config_lua* lua)
 {
 	lua->cache_enabled = false;
 	strcpy(lua->user_path, AS_CONFIG_LUA_USER_PATH);
+}
+
+/**
+ * Initialize global WebAssembly module configuration to defaults.
+ *
+ * @relates as_config
+ */
+static inline void
+as_config_wasm_init(as_config_wasm* wasm)
+{
+	memset(wasm, 0, sizeof(*wasm));
+	wasm->cache_enabled = true;
 }
 
 /**

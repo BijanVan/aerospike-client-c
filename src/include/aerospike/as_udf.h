@@ -117,7 +117,12 @@ typedef enum as_udf_type_e {
 	/**
 	 * Lua
 	 */
-	AS_UDF_TYPE_LUA
+	AS_UDF_TYPE_LUA,
+
+	/**
+	 * WebAssembly
+	 */
+	AS_UDF_TYPE_WASM
 
 } as_udf_type;
 

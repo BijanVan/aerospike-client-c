@@ -52,3 +52,11 @@ chmod -R g-w,o-w $installDir/include/{aerospike,citrusleaf}
 echo cp $targetDir/lib/libaerospike.* $installDir/lib
 cp $targetDir/lib/libaerospike.* $installDir/lib
 chmod g-w,o-w $installDir/lib/libaerospike.*
+
+if [ -d "$targetDir/lib/mod-wasm" ]
+then
+  rm -rf "$installDir/lib/mod-wasm"
+  echo cp -r "$targetDir/lib/mod-wasm" "$installDir/lib/mod-wasm"
+  cp -r "$targetDir/lib/mod-wasm" "$installDir/lib/mod-wasm"
+  chmod -R g-w,o-w "$installDir/lib/mod-wasm"
+fi

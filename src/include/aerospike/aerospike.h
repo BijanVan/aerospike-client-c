@@ -258,6 +258,16 @@ AS_EXTERN void
 aerospike_init_lua(as_config_lua* config);	
 
 /**
+ * Initialize global WebAssembly module configuration.
+ *
+ * @param config 	The WebAssembly configuration to use for client-side stream aggregation.
+ *
+ * @relates aerospike
+ */
+AS_EXTERN void
+aerospike_init_wasm(as_config_wasm* config);
+
+/**
  * Destroy the aerospike instance and associated resources.
  *
  * @code

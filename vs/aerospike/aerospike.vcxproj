@@ -413,6 +413,8 @@
     <ClInclude Include="..\..\src\include\aerospike\as_udf.h" />
     <ClInclude Include="..\..\src\include\aerospike\as_vector_value.h" />
     <ClInclude Include="..\..\src\include\aerospike\as_version.h" />
+    <ClInclude Include="..\..\src\include\aerospike\mod_wasm.h" />
+    <ClInclude Include="..\..\src\include\aerospike\mod_wasm_internal.h" />
     <ClInclude Include="..\..\src\include\aerospike\version.h" />
   </ItemGroup>
   <ItemGroup>
@@ -548,6 +550,7 @@
     <ClCompile Include="..\..\src\main\aerospike\as_udf.c" />
     <ClCompile Include="..\..\src\main\aerospike\as_vector_value.c" />
     <ClCompile Include="..\..\src\main\aerospike\as_version.c" />
+    <ClCompile Include="..\..\src\main\aerospike\mod_wasm.c" />
     <ClCompile Include="..\..\src\main\aerospike\version.c" />
     <ClCompile Include="..\..\src\main\aerospike\_bin.c" />
   </ItemGroup>

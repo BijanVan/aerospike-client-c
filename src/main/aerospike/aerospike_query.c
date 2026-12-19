@@ -43,6 +43,7 @@
 #include <aerospike/as_thread_pool.h>
 #include <aerospike/as_udf_context.h>
 #include <aerospike/mod_lua.h>
+#include <aerospike/mod_wasm_internal.h>
 
 //---------------------------------
 // Imports
@@ -89,7 +90,8 @@ typedef struct as_query_task_s {
 	void* udata;
 	as_error* err;
 	uint32_t* error_mutex;
-	cf_queue* input_queue;
+	uint32_t* cancel_flag;
+	bool is_aggr;
 	cf_queue* complete_q;
 	uint64_t task_id;
 	uint64_t cluster_key;
@@ -104,15 +106,34 @@ typedef struct as_query_task_s {
 	// Sampler decision for this user query. Node commands reuse it.
 	// See as_command_execute_sample().
 	bool metrics_sampled;
+	uint64_t deadline_ns;
 } as_query_task;
+
+typedef struct as_query_input_stream_s {
+	pthread_mutex_t lock;
+	pthread_cond_t cv;
+	as_val** items;
+	size_t head;
+	size_t count;
+	size_t cap;
+	bool closed;
+	bool failed;
+	uint64_t deadline_ns;
+	uint32_t* aborted;
+	uint32_t* error_mutex;
+	as_error* err;
+} as_query_input_stream;
 
 typedef struct as_query_task_aggr_s {
 	const as_query* query;
 	as_stream* input_stream;
 	as_query_user_callback* callback_data;
 	uint32_t* error_mutex;
+	uint32_t* aborted;
 	as_error* err;
 	cf_queue* complete_q;
+	uint64_t deadline_ns;
+	mod_wasm_client_call_t* wasm_call;
 } as_query_task_aggr;
 
 typedef struct as_query_complete_task_s {
@@ -216,7 +237,53 @@ static const as_aerospike_hooks query_aerospike_hooks = {
 	.log = as_query_aerospike_log,
 };
 
-// This is a no-op. the queue and its contents are destroyed at end of aerospike_query_foreach().
+static bool
+as_query_input_stream_init(as_query_input_stream* src, uint64_t deadline_ns,
+	uint32_t* aborted, uint32_t* error_mutex, as_error* err)
+{
+	memset(src, 0, sizeof(*src));
+	src->cap = 64;
+	src->items = (as_val**)cf_malloc(src->cap * sizeof(as_val*));
+
+	if (src->items == NULL) {
+		return false;
+	}
+
+	if (pthread_mutex_init(&src->lock, NULL) != 0) {
+		cf_free(src->items);
+		src->items = NULL;
+		return false;
+	}
+
+	if (pthread_cond_init(&src->cv, NULL) != 0) {
+		pthread_mutex_destroy(&src->lock);
+		cf_free(src->items);
+		src->items = NULL;
+		return false;
+	}
+
+	src->deadline_ns = deadline_ns;
+	src->aborted = aborted;
+	src->error_mutex = error_mutex;
+	src->err = err;
+	return true;
+}
+
+static void
+as_query_input_stream_cleanup(as_query_input_stream* src)
+{
+	for (size_t i = 0; i < src->count; i++) {
+		as_val* val = src->items[(src->head + i) % src->cap];
+		as_val_destroy(val);
+	}
+	cf_free(src->items);
+	src->items = NULL;
+	src->count = 0;
+	pthread_cond_destroy(&src->cv);
+	pthread_mutex_destroy(&src->lock);
+}
+
+// This is a no-op. the stream buffer and its contents are destroyed at end of aerospike_query_foreach().
 static int
 as_input_stream_destroy(as_stream *s)
 {
@@ -226,20 +293,96 @@ as_input_stream_destroy(as_stream *s)
 static as_val*
 as_input_stream_read(const as_stream* s)
 {
-	as_val* val = NULL;
-	cf_queue_pop(as_stream_source(s), &val, CF_QUEUE_FOREVER);
-	return val;
+	as_query_input_stream* src = (as_query_input_stream*)as_stream_source(s);
+	pthread_mutex_lock(&src->lock);
+
+	while (src->count == 0 && ! src->closed) {
+		if (src->deadline_ns == 0) {
+			pthread_cond_wait(&src->cv, &src->lock);
+		}
+		else {
+			uint64_t now = cf_getns();
+
+			if (now >= src->deadline_ns) {
+				pthread_mutex_unlock(&src->lock);
+				return AS_STREAM_END;
+			}
+
+			uint64_t rem_ns = src->deadline_ns - now;
+			uint64_t rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
+			int wait_ms = (rem_ms > 50ULL) ? 50 : (int)rem_ms;
+			struct timespec tp;
+			cf_set_wait_timespec(wait_ms, &tp);
+			pthread_cond_timedwait(&src->cv, &src->lock, &tp);
+		}
+	}
+
+	if (src->count > 0) {
+		as_val* val = src->items[src->head];
+		src->head = (src->head + 1) % src->cap;
+		src->count--;
+		pthread_mutex_unlock(&src->lock);
+		return val;
+	}
+
+	pthread_mutex_unlock(&src->lock);
+	return AS_STREAM_END;
 }
 
 static as_stream_status
 as_input_stream_write(const as_stream* s, as_val* val)
 {
-    if (cf_queue_push(as_stream_source(s), &val) != CF_QUEUE_OK) {
-        as_log_error("Write to client side stream failed.");
-        as_val_destroy(val);
-        return AS_STREAM_ERR;
-    }
-    return AS_STREAM_OK;
+	as_query_input_stream* src = (as_query_input_stream*)as_stream_source(s);
+	pthread_mutex_lock(&src->lock);
+
+	// Out-of-band terminal closure never allocates and cannot fail.
+	if (val == AS_STREAM_END) {
+		src->closed = true;
+		pthread_cond_broadcast(&src->cv);
+		pthread_mutex_unlock(&src->lock);
+		return AS_STREAM_OK;
+	}
+
+	if (src->closed || src->failed) {
+		pthread_mutex_unlock(&src->lock);
+		as_val_destroy(val);
+		return AS_STREAM_ERR;
+	}
+
+	if (src->count == src->cap) {
+		size_t max_cap = SIZE_MAX / sizeof(as_val*);
+		size_t new_cap = (src->cap <= max_cap / 2) ? (src->cap * 2) : 0;
+		as_val** new_items = (new_cap > src->cap)
+			? (as_val**)cf_malloc(new_cap * sizeof(as_val*))
+			: NULL;
+
+		if (new_items == NULL) {
+			// Leave existing buffered items intact and close out-of-band so the
+			// consumer always wakes up cleanly without risking corruption or hangs.
+			src->failed = true;
+			src->closed = true;
+			pthread_cond_broadcast(&src->cv);
+			pthread_mutex_unlock(&src->lock);
+			as_log_error("Write to client side stream failed.");
+			as_val_destroy(val);
+			return AS_STREAM_ERR;
+		}
+
+		for (size_t i = 0; i < src->count; i++) {
+			new_items[i] = src->items[(src->head + i) % src->cap];
+		}
+
+		cf_free(src->items);
+		src->items = new_items;
+		src->head = 0;
+		src->cap = new_cap;
+	}
+
+	src->items[(src->head + src->count) % src->cap] = val;
+	src->count++;
+	pthread_cond_signal(&src->cv);
+	pthread_mutex_unlock(&src->lock);
+	return AS_STREAM_OK;
 }
 
 static const as_stream_hooks input_stream_hooks = {
@@ -253,8 +396,25 @@ static bool
 as_query_aggregate_callback(const as_val* v, void* udata)
 {
 	as_stream* input_stream = (as_stream*)udata;
+	as_query_input_stream* src = (as_query_input_stream*)as_stream_source(input_stream);
+
+	if (v != NULL && src->aborted && as_load_uint32(src->aborted) != 0) {
+		as_val_destroy((as_val*)v);
+		return false;
+	}
+
 	as_stream_status status = as_stream_write(input_stream, (as_val*)v);
-    return status? false : true;
+
+	if (status != AS_STREAM_OK) {
+		// Record queue push failure as a real error (not an intentional abort).
+		if (src->error_mutex && src->err && as_fas_uint32(src->error_mutex, 1) == 0) {
+			as_error_set_message(src->err, AEROSPIKE_ERR_CLIENT,
+				"Write to client side aggregation stream failed");
+		}
+		return false;
+	}
+
+	return true;
 }
 
 static int
@@ -504,7 +664,7 @@ as_query_parse_records_async(as_event_command* cmd)
 static as_status
 as_query_parse_record(uint8_t** pp, as_msg* msg, as_query_task* task, as_error* err)
 {
-	if (task->input_queue) {
+	if (task->is_aggr) {
 		// Parse aggregate return values.
 		*pp = as_command_ignore_fields(*pp, msg->n_fields);
 
@@ -642,6 +802,10 @@ as_query_parse_records(as_error* err, as_command* cmd, as_node* node, uint8_t* b
 		if (as_load_uint32(task->error_mutex)) {
 			err->code = AEROSPIKE_ERR_QUERY_ABORTED;
 			return err->code;
+		}
+
+		if (task->cancel_flag && as_load_uint32(task->cancel_flag)) {
+			return AEROSPIKE_ERR_CLIENT_ABORT;
 		}
 	}
 	return AEROSPIKE_OK;
@@ -1503,6 +1667,21 @@ as_query_command_init(
 	return as_command_write_end(cmd, p);
 }
 
+static bool
+as_query_remaining_ms(uint64_t deadline_ns, uint32_t* out_ms)
+{
+	uint64_t now_ns = cf_getns();
+
+	if (now_ns >= deadline_ns) {
+		*out_ms = 0;
+		return false;
+	}
+
+	uint64_t rem_ms = ((deadline_ns - now_ns) + 999999ULL) / 1000000ULL;
+	*out_ms = (rem_ms > UINT32_MAX) ? UINT32_MAX : (uint32_t)rem_ms;
+	return true;
+}
+
 static as_status
 as_query_command_execute_old(as_query_task* task)
 {
@@ -1513,6 +1692,22 @@ as_query_command_execute_old(as_query_task* task)
 
 	if (task->cluster_key && ! task->first) {
 		uint32_t timeout = task->query_policy? task->query_policy->info_timeout : 10000;
+
+		if (task->deadline_ns != 0) {
+			uint32_t rem_ms = 0;
+			if (! as_query_remaining_ms(task->deadline_ns, &rem_ms)) {
+				status = as_error_set_message(&err, AEROSPIKE_ERR_TIMEOUT,
+					"Query timed out before node validation");
+				if (as_fas_uint32(task->error_mutex, 1) == 0) {
+					as_error_copy(task->err, &err);
+				}
+				return status;
+			}
+			if (timeout == 0 || timeout > rem_ms) {
+				timeout = rem_ms;
+			}
+		}
+
 		status = as_query_validate(&err, task->node, task->query->ns, timeout, task->cluster_key);
 
 		if (status) {
@@ -1525,6 +1720,7 @@ as_query_command_execute_old(as_query_task* task)
 	}
 
 	const as_policy_base* policy;
+	as_policy_base eff_policy;
 	uint8_t flags;
 
 	if (task->query_policy) {
@@ -1534,6 +1730,43 @@ as_query_command_execute_old(as_query_task* task)
 	else {
 		policy = &task->write_policy->base;
 		flags = 0;
+	}
+
+	uint8_t* local_cmd = NULL;
+
+	if (task->deadline_ns != 0) {
+		uint32_t rem_ms = 0;
+		if (! as_query_remaining_ms(task->deadline_ns, &rem_ms)) {
+			status = as_error_set_message(&err, AEROSPIKE_ERR_TIMEOUT,
+				"Query timed out before node execution");
+			if (as_fas_uint32(task->error_mutex, 1) == 0) {
+				as_error_copy(task->err, &err);
+			}
+			return status;
+		}
+		eff_policy = *policy;
+		eff_policy.connect_timeout = 0;
+		eff_policy.total_timeout = rem_ms;
+		if (eff_policy.socket_timeout == 0 || eff_policy.socket_timeout > rem_ms) {
+			eff_policy.socket_timeout = rem_ms;
+		}
+		policy = &eff_policy;
+
+		// Refresh wire transaction_ttl in a worker-private command buffer immediately
+		// before sending so per-node validation delays never restart server-side budgets.
+		if (task->cmd_size >= sizeof(as_proto_msg)) {
+			local_cmd = as_command_buffer_init(task->cmd_size);
+			if (local_cmd == NULL) {
+				status = as_error_set_message(&err, AEROSPIKE_ERR_CLIENT,
+					"Failed to allocate worker command buffer");
+				if (as_fas_uint32(task->error_mutex, 1) == 0) {
+					as_error_copy(task->err, &err);
+				}
+				return status;
+			}
+			memcpy(local_cmd, task->cmd, task->cmd_size);
+			((as_proto_msg*)local_cmd)->m.transaction_ttl = cf_swap_to_be32(rem_ms);
+		}
 	}
 
 	as_command cmd;
@@ -1546,7 +1779,7 @@ as_query_command_execute_old(as_query_task* task)
 	cmd.partition = NULL; // Not referenced when node set.
 	cmd.parse_results_fn = as_query_parse_records;
 	cmd.udata = task;
-	cmd.buf = task->cmd;
+	cmd.buf = local_cmd ? local_cmd : task->cmd;
 	cmd.buf_size = task->cmd_size;
 	cmd.partition_id = 0; // Not referenced when node set.
 	cmd.replica = AS_POLICY_REPLICA_MASTER;
@@ -1562,19 +1795,43 @@ as_query_command_execute_old(as_query_task* task)
 
 	status = as_command_execute_sample(&cmd, &err, true, task->metrics_sampled);
 
+	if (local_cmd != NULL) {
+		as_command_buffer_free(local_cmd, task->cmd_size);
+	}
+
 	if (status) {
-		// Set main error only once.
-		if (as_fas_uint32(task->error_mutex, 1) == 0) {
-			// Don't set error when user aborts query,
-			if (status != AEROSPIKE_ERR_CLIENT_ABORT) {
-				as_error_copy(task->err, &err);
+		// Intentional user/consumer cancellation sets cancel_flag without claiming
+		// error_mutex so other workers stop cleanly while real errors keep their diagnostic.
+		if (status == AEROSPIKE_ERR_CLIENT_ABORT) {
+			if (task->cancel_flag) {
+				as_store_uint32(task->cancel_flag, 1);
 			}
+			return status;
+		}
+		if (as_fas_uint32(task->error_mutex, 1) == 0) {
+			as_error_copy(task->err, &err);
 		}
 		return status;
 	}
 
 	if (task->cluster_key) {
 		uint32_t timeout = task->query_policy? task->query_policy->info_timeout : 10000;
+
+		if (task->deadline_ns != 0) {
+			uint32_t rem_ms = 0;
+			if (! as_query_remaining_ms(task->deadline_ns, &rem_ms)) {
+				status = as_error_set_message(&err, AEROSPIKE_ERR_TIMEOUT,
+					"Query timed out before post-query validation");
+				if (as_fas_uint32(task->error_mutex, 1) == 0) {
+					as_error_copy(task->err, &err);
+				}
+				return status;
+			}
+			if (timeout == 0 || timeout > rem_ms) {
+				timeout = rem_ms;
+			}
+		}
+
 		status = as_query_validate(&err, task->node, task->query->ns, timeout, task->cluster_key);
 
 		if (status) {
@@ -1636,6 +1893,18 @@ as_query_command_execute_new(as_query_task* task)
 	}
 
 	uint8_t* buf = as_command_buffer_init(qb.size);
+	if (buf == NULL) {
+		if (task->query->ops) {
+			as_buffers_destroy(&opsbuffers);
+		}
+		as_buffer_destroy(&qb.argbuffer);
+		as_error_set_message(&err, AEROSPIKE_ERR_CLIENT,
+			"Failed to allocate partition query command buffer");
+		if (as_fas_uint32(task->error_mutex, 1) == 0) {
+			as_error_copy(task->err, &err);
+		}
+		return AEROSPIKE_ERR_CLIENT;
+	}
 	size_t size = as_query_command_init(buf, base_policy, task->query_policy, task->write_policy,
 		task->query, task->query_type, task->task_id, &qb);
 
@@ -1675,12 +1944,17 @@ as_query_command_execute_new(as_query_task* task)
 			return AEROSPIKE_OK;
 		}
 
+		// Intentional user cancellation sets cancel_flag without claiming error_mutex.
+		if (status == AEROSPIKE_ERR_CLIENT_ABORT) {
+			if (task->cancel_flag) {
+				as_store_uint32(task->cancel_flag, 1);
+			}
+			return status;
+		}
+
 		// Set main error only once.
 		if (as_fas_uint32(task->error_mutex, 1) == 0) {
-			// Don't set error when user aborts query,
-			if (status != AEROSPIKE_ERR_CLIENT_ABORT) {
-				as_error_copy(task->err, &err);
-			}
+			as_error_copy(task->err, &err);
 		}
 	}
 	return status;
@@ -1695,14 +1969,24 @@ as_query_worker_old(void* data)
 	complete_task.node = task->node;
 	complete_task.task_id = task->task_id;
 
-	if (as_load_uint32(task->error_mutex) == 0) {
-		complete_task.result = as_query_command_execute_old(task);
+	if (as_load_uint32(task->error_mutex) != 0) {
+		complete_task.result = AEROSPIKE_ERR_QUERY_ABORTED;
+	}
+	else if (task->cancel_flag && as_load_uint32(task->cancel_flag) != 0) {
+		complete_task.result = AEROSPIKE_ERR_CLIENT_ABORT;
 	}
 	else {
-		complete_task.result = AEROSPIKE_ERR_QUERY_ABORTED;
+		complete_task.result = as_query_command_execute_old(task);
 	}
 
 	cf_queue_push(task->complete_q, &complete_task);
+}
+
+static void*
+as_query_worker_old_pthread(void* data)
+{
+	as_query_worker_old(data);
+	return NULL;
 }
 
 static void
@@ -1714,11 +1998,14 @@ as_query_worker_new(void* data)
 	complete_task.node = task->node;
 	complete_task.task_id = task->task_id;
 
-	if (as_load_uint32(task->error_mutex) == 0) {
-		complete_task.result = as_query_command_execute_new(task);
+	if (as_load_uint32(task->error_mutex) != 0) {
+		complete_task.result = AEROSPIKE_ERR_QUERY_ABORTED;
+	}
+	else if (task->cancel_flag && as_load_uint32(task->cancel_flag) != 0) {
+		complete_task.result = AEROSPIKE_ERR_CLIENT_ABORT;
 	}
 	else {
-		complete_task.result = AEROSPIKE_ERR_QUERY_ABORTED;
+		complete_task.result = as_query_command_execute_new(task);
 	}
 
 	cf_queue_push(task->complete_q, &complete_task);
@@ -1733,10 +2020,38 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 	as_status status = AEROSPIKE_OK;
 
 	if (task->query_policy && task->query_policy->fail_on_cluster_change) {
-		status = as_query_validate_begin(task->err, nodes->array[0], query->ns,
-										 task->query_policy->info_timeout, &task->cluster_key);
+		as_error local_err;
+		as_error_init(&local_err);
+		uint32_t info_timeout = task->query_policy->info_timeout;
+
+		if (task->deadline_ns != 0) {
+			uint32_t rem_ms = 0;
+			if (! as_query_remaining_ms(task->deadline_ns, &rem_ms)) {
+				status = as_error_set_message(&local_err, AEROSPIKE_ERR_TIMEOUT,
+					"Query timed out before cluster validation");
+				if (as_fas_uint32(task->error_mutex, 1) == 0) {
+					as_error_copy(task->err, &local_err);
+				}
+				if (task->is_aggr && task->callback) {
+					task->callback(NULL, task->udata);
+				}
+				return status;
+			}
+			if (info_timeout == 0 || info_timeout > rem_ms) {
+				info_timeout = rem_ms;
+			}
+		}
+
+		status = as_query_validate_begin(&local_err, nodes->array[0], query->ns,
+										 info_timeout, &task->cluster_key);
 
 		if (status) {
+			if (as_fas_uint32(task->error_mutex, 1) == 0) {
+				as_error_copy(task->err, &local_err);
+			}
+			if (task->is_aggr && task->callback) {
+				task->callback(NULL, task->udata);
+			}
 			return status;
 		}
 	}
@@ -1750,33 +2065,114 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 	as_query_builder qb;
 	as_query_builder_init(&qb, task->cluster, &opsbuffers, NULL, NULL);
 
+	const as_policy_query* wire_query_policy = task->query_policy;
+	as_policy_query wire_query_policy_copy;
 	const as_policy_base* base_policy = (task->query_policy)? &task->query_policy->base :
 															  &task->write_policy->base;
+
+	if (task->deadline_ns != 0 && task->query_policy != NULL) {
+		uint32_t rem_ms = 0;
+		if (! as_query_remaining_ms(task->deadline_ns, &rem_ms)) {
+			if (query->ops) {
+				as_buffers_destroy(&opsbuffers);
+			}
+			as_error timeout_err;
+			as_error_set_message(&timeout_err, AEROSPIKE_ERR_TIMEOUT,
+				"Query timed out before command build");
+			if (as_fas_uint32(task->error_mutex, 1) == 0) {
+				as_error_copy(task->err, &timeout_err);
+			}
+			if (task->is_aggr && task->callback) {
+				task->callback(NULL, task->udata);
+			}
+			return AEROSPIKE_ERR_TIMEOUT;
+		}
+		wire_query_policy_copy = *task->query_policy;
+		wire_query_policy_copy.base.connect_timeout = 0;
+		wire_query_policy_copy.base.total_timeout = rem_ms;
+		if (wire_query_policy_copy.base.socket_timeout == 0 ||
+			wire_query_policy_copy.base.socket_timeout > rem_ms) {
+			wire_query_policy_copy.base.socket_timeout = rem_ms;
+		}
+		wire_query_policy = &wire_query_policy_copy;
+		base_policy = &wire_query_policy->base;
+	}
 
 	qb.cluster = task->cluster;
 
 	// Build Command. It's okay to share command across threads because old query protocol does
 	// not have retries. If retries were allowed, the timeout field in the command would change on
 	// retry which would conflict with other threads.
-	status = as_query_command_size(base_policy, task->query_policy, task->query, &qb, task->err);
+	as_error cmd_err;
+	as_error_init(&cmd_err);
+	status = as_query_command_size(base_policy, wire_query_policy, task->query, &qb, &cmd_err);
 
 	if (status != AEROSPIKE_OK) {
 		if (query->ops) {
 			as_buffers_destroy(&opsbuffers);
 		}
+		if (as_fas_uint32(task->error_mutex, 1) == 0) {
+			as_error_copy(task->err, &cmd_err);
+		}
+		if (task->is_aggr && task->callback) {
+			task->callback(NULL, task->udata);
+		}
 		return status;
 	}
 
 	uint8_t* cmd = as_command_buffer_init(qb.size);
-	size_t size = as_query_command_init(cmd, base_policy, task->query_policy, task->write_policy,
+	if (cmd == NULL) {
+		if (query->ops) {
+			as_buffers_destroy(&opsbuffers);
+		}
+		as_buffer_destroy(&qb.argbuffer);
+		as_error alloc_err;
+		as_error_set_message(&alloc_err, AEROSPIKE_ERR_CLIENT,
+			"Failed to allocate query command buffer");
+		if (as_fas_uint32(task->error_mutex, 1) == 0) {
+			as_error_copy(task->err, &alloc_err);
+		}
+		if (task->is_aggr && task->callback) {
+			task->callback(NULL, task->udata);
+		}
+		return AEROSPIKE_ERR_CLIENT;
+	}
+
+	size_t size = as_query_command_init(cmd, base_policy, wire_query_policy, task->write_policy,
 		task->query, task->query_type, task->task_id, &qb);
 
 	task->cmd = cmd;
 	task->cmd_size = size;
 	task->complete_q = cf_queue_create(sizeof(as_query_complete_task), true);
+	if (task->complete_q == NULL) {
+		as_command_buffer_free(cmd, qb.size);
+		as_error q_err;
+		as_error_set_message(&q_err, AEROSPIKE_ERR_CLIENT,
+			"Failed to allocate query completion queue");
+		if (as_fas_uint32(task->error_mutex, 1) == 0) {
+			as_error_copy(task->err, &q_err);
+		}
+		if (task->is_aggr && task->callback) {
+			task->callback(NULL, task->udata);
+		}
+		return AEROSPIKE_ERR_CLIENT;
+	}
 
 	uint32_t n_wait_nodes = nodes->size;
 	uint32_t thread_pool_size = task->cluster->thread_pool.thread_size;
+	// For deadline-bounded WASM aggregations, bypass cluster->thread_pool (inline for 1 node,
+	// dedicated joinable pthreads for >1 nodes) so unrelated pool saturation cannot block past deadline_ns.
+	bool use_dedicated_pthreads = (task->deadline_ns != 0 && nodes->size > 1);
+	bool run_inline = (task->deadline_ns != 0 && nodes->size == 1);
+	pthread_t* node_threads = use_dedicated_pthreads
+		? (pthread_t*)cf_malloc(sizeof(pthread_t) * nodes->size)
+		: NULL;
+	uint32_t n_pthreads = 0;
+
+	if (use_dedicated_pthreads && node_threads == NULL) {
+		use_dedicated_pthreads = false;
+		run_inline = true;
+	}
 
 	// Run tasks in parallel.
 	for (uint32_t i = 0; i < nodes->size; i++) {
@@ -1785,9 +2181,24 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 		as_query_task* task_node = alloca(sizeof(as_query_task));
 		memcpy(task_node, task, sizeof(as_query_task));
 		task_node->node = nodes->array[i];
-		
-		// If the thread pool size is > 0 farm out the tasks to the pool, otherwise run in current thread.
-		if (thread_pool_size > 0) {
+
+		if (use_dedicated_pthreads) {
+			int rc = pthread_create(&node_threads[n_pthreads], NULL,
+				as_query_worker_old_pthread, task_node);
+
+			if (rc == 0) {
+				n_pthreads++;
+			}
+			else {
+				if (as_fas_uint32(task->error_mutex, 1) == 0) {
+					status = as_error_update(task->err, AEROSPIKE_ERR_CLIENT,
+						"Failed to spawn query worker thread: %d", rc);
+				}
+				n_wait_nodes = n_pthreads;
+				break;
+			}
+		}
+		else if (! run_inline && thread_pool_size > 0) {
 			int rc = as_thread_pool_queue_task(&task->cluster->thread_pool, as_query_worker_old, task_node);
 			
 			if (rc) {
@@ -1800,8 +2211,13 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 				n_wait_nodes = i;
 				break;
 			}
-		} else {
-			if ((status = as_query_command_execute_old(task_node)) != AEROSPIKE_OK) {
+		}
+		else {
+			as_status node_st = as_query_command_execute_old(task_node);
+			if (node_st != AEROSPIKE_OK) {
+				if (node_st != AEROSPIKE_ERR_CLIENT_ABORT) {
+					status = node_st;
+				}
 				break;
 			}
 		}
@@ -1809,19 +2225,43 @@ as_query_execute(as_query_task* task, const as_query* query, as_nodes* nodes)
 	}
 
 	// Wait for tasks to complete.
-	if (thread_pool_size > 0) {
+	if (use_dedicated_pthreads) {
+		for (uint32_t i = 0; i < n_pthreads; i++) {
+			pthread_join(node_threads[i], NULL);
+		}
+		cf_free(node_threads);
+
 		for (uint32_t i = 0; i < n_wait_nodes; i++) {
 			as_query_complete_task complete;
 			cf_queue_pop(task->complete_q, &complete, CF_QUEUE_FOREVER);
-			
-			if (complete.result != AEROSPIKE_OK && status == AEROSPIKE_OK) {
+
+			if (complete.result != AEROSPIKE_OK &&
+				complete.result != AEROSPIKE_ERR_CLIENT_ABORT &&
+				status == AEROSPIKE_OK) {
+				status = complete.result;
+			}
+		}
+	}
+	else if (! run_inline && thread_pool_size > 0) {
+		for (uint32_t i = 0; i < n_wait_nodes; i++) {
+			as_query_complete_task complete;
+			cf_queue_pop(task->complete_q, &complete, CF_QUEUE_FOREVER);
+
+			if (complete.result != AEROSPIKE_OK &&
+				complete.result != AEROSPIKE_ERR_CLIENT_ABORT &&
+				status == AEROSPIKE_OK) {
 				status = complete.result;
 			}
 		}
 	}
 	
-	// If user aborts query, command is considered successful.
-	if (status == AEROSPIKE_ERR_CLIENT_ABORT) {
+	// For non-aggregation queries all workers have completed so reading task->err->code is race-free.
+	// Aggregation queries reconcile err->code after joining the aggregation thread.
+	if (! task->is_aggr && task->err->code != AEROSPIKE_OK) {
+		status = task->err->code;
+	}
+	else if (status == AEROSPIKE_ERR_CLIENT_ABORT) {
+		// If user aborts query, command is considered successful.
 		status = AEROSPIKE_OK;
 	}
 	
@@ -1862,36 +2302,74 @@ as_query_aggregate(void* data)
 	// Apply the UDF to the result stream
 	as_result res;
 	as_result_init(&res);
-	
-	as_status status = as_module_apply_stream(&mod_lua, &ctx, query->apply.module, query->apply.function, task->input_stream, query->apply.arglist, &output_stream, &res);
-	
-	if (status) {
-		// Aggregation failed. Abort entire query.
-		if (as_fas_uint32(task->error_mutex, 1) == 0) {
-			char* rs = as_module_err_string(status);
-			
-			if (res.value) {
-				switch (as_val_type(res.value)) {
-					case AS_STRING: {
-						as_string* lua_s = as_string_fromval(res.value);
-						char* lua_err  = (char*)as_string_tostring(lua_s);
-						status = as_error_update(task->err, AEROSPIKE_ERR_UDF, "%s : %s", rs, lua_err);
-						break;
-					}
-						
-					default:
-						status = as_error_update(task->err, AEROSPIKE_ERR_UDF, "%s : Unknown stack as_val type", rs);
-						break;
+
+	as_status status;
+
+	if (task->wasm_call != NULL) {
+		status = mod_wasm_client_execute_stream(task->wasm_call, &ctx,
+			query->apply.module, query->apply.function, task->input_stream,
+			&output_stream, task->deadline_ns, task->aborted, &res);
+
+		if (status != AEROSPIKE_OK) {
+			if (as_fas_uint32(task->error_mutex, 1) == 0) {
+				if (res.value && as_val_type(res.value) == AS_STRING) {
+					as_string* wasm_s = as_string_fromval(res.value);
+					const char* wasm_err = as_string_tostring(wasm_s);
+					status = as_error_update(task->err, status, "WASM: %s", wasm_err);
+				}
+				else {
+					status = as_error_set_message(task->err, status,
+						status == AEROSPIKE_ERR_TIMEOUT
+							? "WASM aggregation timed out"
+							: "WASM aggregation execution error");
 				}
 			}
-			else {
-				status = as_error_set_message(task->err, AEROSPIKE_ERR_UDF, rs);
+		}
+
+		// Signal producers to stop whether WASM failed or exited early without draining
+		// the full input stream, strictly AFTER error_mutex publication on failure.
+		if (task->aborted != NULL) {
+			as_store_uint32(task->aborted, 1);
+		}
+	}
+	else {
+		status = as_module_apply_stream(&mod_lua, &ctx, query->apply.module, query->apply.function, task->input_stream, query->apply.arglist, &output_stream, &res);
+
+		if (status) {
+			// Aggregation failed. Abort entire query.
+			if (as_fas_uint32(task->error_mutex, 1) == 0) {
+				char* rs = as_module_err_string(status);
+
+				if (res.value) {
+					switch (as_val_type(res.value)) {
+						case AS_STRING: {
+							as_string* lua_s = as_string_fromval(res.value);
+							char* lua_err  = (char*)as_string_tostring(lua_s);
+							status = as_error_update(task->err, AEROSPIKE_ERR_UDF, "%s : %s", rs, lua_err);
+							break;
+						}
+
+						default:
+							status = as_error_update(task->err, AEROSPIKE_ERR_UDF, "%s : Unknown stack as_val type", rs);
+							break;
+					}
+				}
+				else {
+					status = as_error_set_message(task->err, AEROSPIKE_ERR_UDF, rs);
+				}
+				cf_free(rs);
 			}
-			cf_free(rs);
 		}
 	}
 	as_result_destroy(&res);
 	cf_queue_push(task->complete_q, &status);
+}
+
+static void*
+as_query_aggregate_pthread(void* data)
+{
+	as_query_aggregate(data);
+	return NULL;
 }
 
 static as_status
@@ -1921,7 +2399,7 @@ as_query_partitions(
 
 		// Initialize task.
 		uint32_t error_mutex = 0;
-
+		uint32_t cancel_flag = 0;
 		as_query_task task = {
 			.node = NULL,
 			.np = NULL,
@@ -1934,7 +2412,8 @@ as_query_partitions(
 			.udata = udata,
 			.err = err,
 			.error_mutex = &error_mutex,
-			.input_queue = NULL,
+			.cancel_flag = &cancel_flag,
+			.is_aggr = false,
 			.complete_q = NULL,
 			.task_id = task_id,
 			.cluster_key = 0,
@@ -1943,12 +2422,19 @@ as_query_partitions(
 			.metrics_call_begin = call_begin,
 			.query_type = QUERY_FOREGROUND,
 			.first = true,
-			.metrics_sampled = sampled
+			.metrics_sampled = sampled,
+			.deadline_ns = 0
 		};
+
+		bool client_aborted = false;
 
 		if (n_nodes > 1) {
 			uint32_t n_wait_nodes = n_nodes;
 			task.complete_q = cf_queue_create(sizeof(as_query_complete_task), true);
+			if (task.complete_q == NULL) {
+				return as_error_set_message(err, AEROSPIKE_ERR_CLIENT,
+					"Failed to allocate partition query completion queue");
+			}
 
 			// Run node queries in parallel.
 			for (uint32_t i = 0; i < n_nodes; i++) {
@@ -1978,8 +2464,11 @@ as_query_partitions(
 			for (uint32_t i = 0; i < n_wait_nodes; i++) {
 				as_query_complete_task complete;
 				cf_queue_pop(task.complete_q, &complete, CF_QUEUE_FOREVER);
-				
-				if (complete.result != AEROSPIKE_OK && status == AEROSPIKE_OK) {
+
+				if (complete.result == AEROSPIKE_ERR_CLIENT_ABORT) {
+					client_aborted = true;
+				}
+				else if (complete.result != AEROSPIKE_OK && status == AEROSPIKE_OK) {
 					status = complete.result;
 				}
 			}
@@ -1998,8 +2487,15 @@ as_query_partitions(
 			}
 		}
 
-		// If user aborts query, command is considered successful.
-		if (status == AEROSPIKE_ERR_CLIENT_ABORT) {
+		// Prefer any published originating error over AEROSPIKE_ERR_QUERY_ABORTED or
+		// client cancellation from racing workers.
+		if (err->code != AEROSPIKE_OK) {
+			return err->code;
+		}
+
+		// If user aborts query and no worker failed, command is considered successful.
+		if (status == AEROSPIKE_ERR_CLIENT_ABORT ||
+			(status == AEROSPIKE_OK && client_aborted)) {
 			status = AEROSPIKE_OK;
 			break;
 		}
@@ -2493,8 +2989,7 @@ aerospike_query_foreach_internal(
 		}
 	}
 
-	// Rejected before the aggregation thread starts, since a command build failure in
-	// as_query_execute() never closes the aggregation input stream.
+	// Reject top-k / orderBy upfront before starting the aggregation thread.
 	if (query->apply.function[0] && as_query_has_topk_settings(query)) {
 		return as_error_set_message(err, AEROSPIKE_ERR_PARAM,
 			"orderBy is incompatible with aggregate UDFs; use the UDF's own reduce stage");
@@ -2566,6 +3061,7 @@ aerospike_query_foreach_internal(
 	}
 
 	uint32_t error_mutex = 0;
+	uint32_t cancel_flag = 0;
 	uint64_t task_id = as_random_get_uint64();
 		
 	// Initialize task.
@@ -2581,7 +3077,8 @@ aerospike_query_foreach_internal(
 		.udata = NULL,
 		.err = err,
 		.error_mutex = &error_mutex,
-		.input_queue = NULL,
+		.cancel_flag = &cancel_flag,
+		.is_aggr = false,
 		.complete_q = NULL,
 		.task_id = task_id,
 		.cluster_key = 0,
@@ -2590,16 +3087,64 @@ aerospike_query_foreach_internal(
 		.metrics_call_begin = 0,
 		.query_type = QUERY_FOREGROUND,
 		.first = true,
-		.metrics_sampled = false
+		.metrics_sampled = false,
+		.deadline_ns = 0
 	};
 		
 	if (query->apply.function[0]) {
+		// Start the query clock before WASM module compilation/argument snapshotting so
+		// total_timeout accounts for preparation time as well as execution.
+		uint64_t query_start_ns = cf_getns();
+
+		mod_wasm_client_call_t* wasm_call = NULL;
+		bool is_wasm = mod_wasm_client_prepare_stream(query->apply.module,
+			query->apply.arglist, &wasm_call);
+
+		uint64_t deadline_ns = 0;
+
+		if (is_wasm) {
+			as_status prep_st = mod_wasm_client_call_prep_status(wasm_call);
+
+			if (prep_st != AEROSPIKE_OK) {
+				status = as_error_update(err, prep_st, "WASM: %s",
+					mod_wasm_client_call_prep_error(wasm_call));
+				mod_wasm_client_call_destroy(wasm_call);
+				as_cluster_release_all_nodes(nodes);
+				return status;
+			}
+
+			deadline_ns = mod_wasm_client_call_deadline_ns(wasm_call,
+				query_start_ns, policy->base.total_timeout);
+
+			uint32_t rem_ms = 0;
+			if (! as_query_remaining_ms(deadline_ns, &rem_ms)) {
+				status = as_error_set_message(err, AEROSPIKE_ERR_TIMEOUT,
+					"WASM: query timed out during module preparation");
+				mod_wasm_client_call_destroy(wasm_call);
+				as_cluster_release_all_nodes(nodes);
+				return status;
+			}
+
+			// Propagate the single absolute deadline to all node producers so queued
+			// workers never restart the budget and stalled sockets never outlive WASM.
+			task.deadline_ns = deadline_ns;
+		}
+
 		// Query with aggregation.
-		task.input_queue = cf_queue_create(sizeof(void*), true);
-		
+		task.is_aggr = true;
+
+		as_query_input_stream input_stream_ctx;
+		if (! as_query_input_stream_init(&input_stream_ctx,
+				is_wasm ? deadline_ns : 0, &cancel_flag, &error_mutex, err)) {
+			mod_wasm_client_call_destroy(wasm_call);
+			as_cluster_release_all_nodes(nodes);
+			return as_error_set_message(err, AEROSPIKE_ERR_CLIENT,
+				"Failed to allocate aggregation input stream");
+		}
+
 		// Stream for results from each node
 		as_stream input_stream;
-		as_stream_init(&input_stream, task.input_queue, &input_stream_hooks);
+		as_stream_init(&input_stream, &input_stream_ctx, &input_stream_hooks);
 		
 		task.callback = as_query_aggregate_callback;
 		task.udata = &input_stream;
@@ -2613,41 +3158,65 @@ aerospike_query_foreach_internal(
 		task_aggr.input_stream = &input_stream;
 		task_aggr.callback_data = &callback_data;
 		task_aggr.error_mutex = &error_mutex;
+		task_aggr.aborted = &cancel_flag;
 		task_aggr.err = err;
 		task_aggr.complete_q = cf_queue_create(sizeof(as_status), true);
-		
-		// Run lua aggregation in separate thread.
-		int rc = as_thread_pool_queue_task(&cluster->thread_pool, as_query_aggregate, &task_aggr);
-		
+		if (task_aggr.complete_q == NULL) {
+			mod_wasm_client_call_destroy(wasm_call);
+			as_query_input_stream_cleanup(&input_stream_ctx);
+			as_cluster_release_all_nodes(nodes);
+			return as_error_set_message(err, AEROSPIKE_ERR_CLIENT,
+				"Failed to allocate aggregation completion queue");
+		}
+		task_aggr.deadline_ns = deadline_ns;
+		task_aggr.wasm_call = wasm_call;
+
+		// Run aggregation in a separate thread. WASM uses a dedicated joinable pthread so
+		// consumer execution can never starve node producers in cluster->thread_pool.
+		pthread_t aggr_thread;
+		bool using_pthread = false;
+		int rc;
+
+		if (is_wasm) {
+			rc = pthread_create(&aggr_thread, NULL, as_query_aggregate_pthread, &task_aggr);
+			using_pthread = (rc == 0);
+		}
+		else {
+			rc = as_thread_pool_queue_task(&cluster->thread_pool, as_query_aggregate, &task_aggr);
+		}
+
 		if (rc == 0) {
 			status = as_query_execute(&task, query, nodes);
-			
+
 			// Wait for aggregation thread to finish.
 			as_status complete_status = AEROSPIKE_OK;
+
+			if (using_pthread) {
+				pthread_join(aggr_thread, NULL);
+			}
+
 			cf_queue_pop(task_aggr.complete_q, &complete_status, CF_QUEUE_FOREVER);
-			
-			if (complete_status != AEROSPIKE_OK && status == AEROSPIKE_OK) {
+
+			if (err->code != AEROSPIKE_OK) {
+				status = err->code;
+			}
+			else if (complete_status != AEROSPIKE_OK && status == AEROSPIKE_OK) {
 				status = complete_status;
 			}
 		}
 		else {
 			status = as_error_update(err, AEROSPIKE_ERR_CLIENT, "Failed to add aggregate thread: %d", rc);
 		}
-			
+
+		mod_wasm_client_call_destroy(wasm_call);
 		cf_queue_destroy(task_aggr.complete_q);
-		
-		// Empty input queue.
-		as_val* val = NULL;
-		while (cf_queue_pop(task.input_queue, &val, CF_QUEUE_NOWAIT) == CF_QUEUE_OK) {
-			as_val_destroy(val);
-		}
-		cf_queue_destroy(task.input_queue);
+		as_query_input_stream_cleanup(&input_stream_ctx);
 	}
 	else {
 		// Normal query without aggregation.
 		task.callback = callback;
 		task.udata = udata;
-		task.input_queue = 0;
+		task.is_aggr = false;
 		status = as_query_execute(&task, query, nodes);
 	}
 
@@ -3057,7 +3626,8 @@ aerospike_query_background(
 		.udata = NULL,
 		.err = err,
 		.error_mutex = &error_mutex,
-		.input_queue = NULL,
+		.cancel_flag = NULL,
+		.is_aggr = false,
 		.complete_q = NULL,
 		.task_id = task_id,
 		.cluster_key = 0,
@@ -3066,7 +3636,8 @@ aerospike_query_background(
 		.metrics_call_begin = 0,
 		.query_type = QUERY_BACKGROUND,
 		.first = true,
-		.metrics_sampled = false
+		.metrics_sampled = false,
+		.deadline_ns = 0
 	};
 
 	status = as_query_execute(&task, query, nodes);

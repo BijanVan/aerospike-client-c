@@ -80,3 +80,38 @@ $(MOD_LUA)/$(TARGET_LIB)/libmod_lua.a: $(COMMON)/$(TARGET_LIB)/libaerospike-comm
 
 .PHONY: MOD_LUA-prepare
 	$(MAKE) -e -C $(MOD_LUA) prepare COMMON=$(COMMON) LUAMOD=$(LUAMOD)
+
+###############################################################################
+##  MOD-WASM MODULE                                                          ##
+###############################################################################
+
+ifeq ($(USE_WASM),1)
+
+PIXI ?= $(shell command -v pixi 2>/dev/null || echo $(HOME)/.pixi/bin/pixi)
+
+.PHONY: MOD_WASM-build
+MOD_WASM-build:
+	$(PIXI) run --manifest-path $(MOD_WASM)/pixi.toml build
+	@mkdir -p $(MOD_WASM_STAGE_LIB) $(MOD_WASM_OBJ_DIR) $(dir $(MOD_WASM_STAMP))
+	@cp -L $(MOD_WASM_ENV_LIB)/libwasmtime.so $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libwasmtime.so.tmp $(MOD_WASM_STAGE_LIB)/libwasmtime.so
+	@cp -L $(MOD_WASM_ENV_LIB)/libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libstdc++.so.6.tmp $(MOD_WASM_STAGE_LIB)/libstdc++.so.6
+	@ln -sfn libstdc++.so.6 $(MOD_WASM_STAGE_LIB)/libstdc++.so
+	@cp -L $(MOD_WASM_ENV_LIB)/libgcc_s.so.1 $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so.1
+	@cp $(MOD_WASM_ENV_LIB)/libgcc_s.so $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp && mv -f $(MOD_WASM_STAGE_LIB)/libgcc_s.so.tmp $(MOD_WASM_STAGE_LIB)/libgcc_s.so
+	@new_sig="$$(sha256sum $(MOD_WASM_ARCHIVE) | awk '{print $$1}')"; \
+	if [ ! -f $(MOD_WASM_STAMP) ] || [ "$$(cat $(MOD_WASM_STAMP))" != "$$new_sig" ] || [ -z "$$(ls -A $(MOD_WASM_OBJ_DIR) 2>/dev/null)" ]; then \
+		rm -f $(MOD_WASM_OBJ_DIR)/*.o && \
+		(cd $(MOD_WASM_OBJ_DIR) && $(AR) x $(MOD_WASM_ARCHIVE)) && \
+		printf '%s\n' "$$new_sig" > $(MOD_WASM_STAMP); \
+	fi
+
+$(MOD_WASM_STAMP): MOD_WASM-build
+
+.PHONY: MOD_WASM-prepare
+MOD_WASM-prepare:
+
+.PHONY: MOD_WASM-clean
+MOD_WASM-clean:
+	@rm -rf $(MOD_WASM_OBJ_DIR) $(MOD_WASM_STAGE_LIB) $(MOD_WASM_STAMP)
+
+endif
