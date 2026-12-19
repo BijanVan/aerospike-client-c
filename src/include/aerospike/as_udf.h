@@ -110,17 +110,17 @@ typedef struct as_udf_call_s {
 } as_udf_call;
 
 /**
- * Enumeration of UDF types
+ * Enumeration of UDF module types.
  */
 typedef enum as_udf_type_e {
 
 	/**
-	 * Lua
+	 * Lua UDF module (`.lua` source file, `udf-type=LUA`).
 	 */
 	AS_UDF_TYPE_LUA,
 
 	/**
-	 * WebAssembly
+	 * WebAssembly UDF module (`.wasm` wasm32-wasip1 reactor binary, `udf-type=WASM`).
 	 */
 	AS_UDF_TYPE_WASM
 
@@ -165,7 +165,7 @@ typedef struct as_udf_file_s {
 	} content;
 
 	/**
-	 * The type of UDF
+	 * The type of UDF (`AS_UDF_TYPE_LUA` or `AS_UDF_TYPE_WASM`).
 	 */
 	as_udf_type type;
 

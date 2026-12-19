@@ -258,9 +258,30 @@ AS_EXTERN void
 aerospike_init_lua(as_config_lua* config);	
 
 /**
- * Initialize global WebAssembly module configuration.
+ * Initialize or reconfigure global WebAssembly module settings for client-side stream aggregation.
  *
- * @param config 	The WebAssembly configuration to use for client-side stream aggregation.
+ * This configuration is process-wide, copied by value (caller need not keep `*config` alive after
+ * return), and applies to all `aerospike` client instances. In `USE_WASM=1` (`AS_USE_WASM`) builds
+ * it is thread-safe and may be called before or after `aerospike_connect()`: in-flight aggregation
+ * queries retain a reference-counted handle to their prior runtime while new queries lazily
+ * instantiate a runtime with the updated configuration. In `USE_WASM=0` disabled builds this
+ * function remains linkable as a no-op (no runtime is configured or created).
+ *
+ * Unless built with `USE_XDR`, if `aerospike_init_wasm()` has not been called before the first
+ * `aerospike_connect()`, `aerospike_connect()` automatically initializes global WASM settings once
+ * using `as_config_wasm_init()` defaults. Independently, `aerospike_init_lua()` (or the first
+ * `aerospike_connect()` if Lua was not yet initialized) registers `lua.user_path` as the fallback
+ * search directory when `user_path` is empty. Passing `NULL` resets configuration to defaults.
+ *
+ * @code
+ * as_config_wasm wasm;
+ * as_config_wasm_init(&wasm);
+ * strcpy(wasm.user_path, "/path/to/wasm/udfs");
+ * wasm.call_timeout_ms = 10000;
+ * aerospike_init_wasm(&wasm);
+ * @endcode
+ *
+ * @param config 	The WebAssembly configuration to copy and apply process-wide, or NULL for defaults.
  *
  * @relates aerospike
  */

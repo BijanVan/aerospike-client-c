@@ -47,6 +47,12 @@ extern "C" {
 /**
  * List the UDF files in the cluster.
  *
+ * Each entry's `file->type` is parsed from the server's `type=` field (`AS_UDF_TYPE_LUA` for
+ * `LUA`, `AS_UDF_TYPE_WASM` for `WASM`; defaults to `AS_UDF_TYPE_LUA` if omitted or unrecognized).
+ * Entries contain metadata (`name`, `type`, `hash`) without file contents. If `files` was
+ * initialized with capacity `0`, it is allocated to fit the response; otherwise at most
+ * `files->capacity` entries are populated.
+ *
  * @code
  * as_udf_files files;
  * as_udf_files_init(&files, 0);
@@ -58,7 +64,8 @@ extern "C" {
  * 	   printf("files[%d]:\n", files.size);
  * 	   for(int i = 0; i < files.size; i++) {
  * 	       as_udf_file * file = &files.entries[i];
- * 	       printf("  - %s (%d) [%s]\n", file->name, file->type, file->hash);
+ * 	       printf("  - %s (%s) [%s]\n", file->name,
+ * 	           file->type == AS_UDF_TYPE_WASM ? "WASM" : "LUA", file->hash);
  * 	   }
  * }
  * 
@@ -82,17 +89,23 @@ aerospike_udf_list(
 /**
  * Get specified UDF file from the cluster.
  *
+ * Supports both Lua (`.lua`, `AS_UDF_TYPE_LUA`) and WebAssembly (`.wasm`, `AS_UDF_TYPE_WASM`)
+ * modules. `file->type` is parsed from the server's `type=` response field, falling back to
+ * `type` (normalized to `AS_UDF_TYPE_LUA` if unrecognized) when the server omits or returns an
+ * unknown `type=`. For `AS_UDF_TYPE_WASM`, `file->content.bytes` holds raw binary `.wasm` bytes
+ * (not NUL-terminated text).
+ *
  * @code
  * as_udf_file file;
  * as_udf_file_init(&file);
  * 
- * if (aerospike_udf_get(&as, &err, NULL, "my.lua", AS_UDF_TYPE_LUA, &file) != AEROSPIKE_OK) {
+ * if (aerospike_udf_get(&as, &err, NULL, "my.wasm", AS_UDF_TYPE_WASM, &file) != AEROSPIKE_OK) {
  *     fprintf(stderr, "error(%d) %s at [%s:%d]", err.code, err.message, err.file, err.line);
  * }
  * else {
- *     printf("%s type=%d hash=%s size=%d:\n", file.name, file.type. file.hash, file.content.size);
- *     if (file.type == AS_UDF_TYPE_UDF) {
- *         printf("%s", file.content.bytes)
+ *     printf("%s type=%d hash=%s size=%u\n", file.name, file.type, file.hash, file.content.size);
+ *     if (file.type == AS_UDF_TYPE_LUA) {
+ *         printf("%.*s\n", (int)file.content.size, (const char*)file.content.bytes);
  *     }
  * }
  * 
@@ -102,9 +115,10 @@ aerospike_udf_list(
  * @param as			The aerospike instance to use for this operation.
  * @param err			The as_error to be populated if an error occurs.
  * @param policy		The policy to use for this operation. If NULL, then the default policy will be used.
- * @param filename		The name of the UDF file.
- * @param type			The type of UDF file.
- * @param file			The file from the cluster.
+ * @param filename		The name of the UDF file (e.g., `"my.lua"` or `"my.wasm"`).
+ * @param type			Fallback UDF type (`AS_UDF_TYPE_LUA` or `AS_UDF_TYPE_WASM`) used if the
+ * 						server omits or returns an unrecognized `type=` field.
+ * @param file			The file populated from the cluster.
  *
  * @return AEROSPIKE_OK if successful. Otherwise an error occurred.
  *
@@ -118,14 +132,19 @@ aerospike_udf_get(
 
 /**
  * Put a UDF file into the cluster.  This function will return before the put is completed on
- * all nodes.  Use aerospike_udf_put_wait() when need to wait for completion.
+ * all nodes.  Use aerospike_udf_put_wait() when you need to wait for completion.
+ *
+ * `type` must be `AS_UDF_TYPE_LUA` (sent as `udf-type=LUA`) or `AS_UDF_TYPE_WASM` (sent as
+ * `udf-type=WASM`); any other value fails with `AEROSPIKE_ERR_PARAM`. The server requires a
+ * `.wasm` extension iff `type == AS_UDF_TYPE_WASM` (Lua extension restrictions depend on server
+ * sandbox configuration) and performs a best-effort check to reject cross-language stem conflicts
+ * between `.lua` and `.wasm` modules.
  *
  * @code
  * as_bytes content;
- * as_bytes_init(&content);
- * ...
+ * as_bytes_init_wrap(&content, wasm_bytes, wasm_size, false);
  * 
- * if (aerospike_udf_put(&as, &err, NULL, "my.lua", AS_UDF_TYPE_LUA, &content) != AEROSPIKE_OK) {
+ * if (aerospike_udf_put(&as, &err, NULL, "my.wasm", AS_UDF_TYPE_WASM, &content) != AEROSPIKE_OK) {
  *     fprintf(stderr, "error(%d) %s at [%s:%d]", err.code, err.message, err.file, err.line);
  * }
  * 
@@ -135,9 +154,10 @@ aerospike_udf_get(
  * @param as			The aerospike instance to use for this operation.
  * @param err			The as_error to be populated if an error occurs.
  * @param policy		The policy to use for this operation. If NULL, then the default policy will be used.
- * @param filename		The name of the UDF file.
- * @param type			The type of UDF file.
- * @param content		The file of the UDF file.
+ * @param filename		UDF file path (basename sent to cluster; must end in `.wasm` iff
+ * 						`type == AS_UDF_TYPE_WASM`).
+ * @param type			The type of UDF file (`AS_UDF_TYPE_LUA` or `AS_UDF_TYPE_WASM`).
+ * @param content		The raw contents of the UDF file (Lua source or `.wasm` binary bytes).
  *
  * @return AEROSPIKE_OK if UDF put was started. Otherwise an error occurred.
  *

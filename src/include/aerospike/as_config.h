@@ -33,19 +33,31 @@ extern "C" {
 
 #ifdef __linux__
 /**
- * Default path to the user UDF files.
+ * Default path to the user Lua UDF files.
  */
 #define AS_CONFIG_LUA_USER_PATH "/opt/aerospike/client/usr/udf/lua"
+/**
+ * Default fallback path to the user WebAssembly (`.wasm`) UDF files when
+ * `as_config_wasm::user_path` is empty.
+ */
 #define AS_CONFIG_WASM_USER_PATH "/opt/aerospike/client/usr/udf/wasm"
 #endif
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #define AS_CONFIG_LUA_USER_PATH "/usr/local/aerospike/client/usr/udf/lua"
+/**
+ * Default fallback path to the user WebAssembly (`.wasm`) UDF files on macOS/FreeBSD when
+ * `as_config_wasm::user_path` is empty.
+ */
 #define AS_CONFIG_WASM_USER_PATH "/usr/local/aerospike/client/usr/udf/wasm"
 #endif
 
 #if defined(_MSC_VER)
 #define AS_CONFIG_LUA_USER_PATH "C:/aerospike/client/usr/udf/lua"
+/**
+ * Default fallback path to the user WebAssembly (`.wasm`) UDF files on Windows when
+ * `as_config_wasm::user_path` is empty.
+ */
 #define AS_CONFIG_WASM_USER_PATH "C:/aerospike/client/usr/udf/wasm"
 #endif
 
@@ -224,52 +236,73 @@ typedef struct as_config_lua_s {
 } as_config_lua;
 
 /**
- * WebAssembly module config
+ * Global WebAssembly module configuration for client-side stream aggregation.
+ *
+ * Passed to aerospike_init_wasm() (intentionally kept out of `as_config` to preserve ABI).
+ *
+ * Module path resolution:
+ * - If `user_path` is non-empty, only `user_path` is searched for `<module>.wasm`.
+ * - If `user_path` is empty, `AS_CONFIG_WASM_USER_PATH` is searched first, followed by
+ *   `as_config_lua::user_path` (from `aerospike_init_lua()` / `aerospike_connect()`).
+ *   The current working directory (`.`) is never searched implicitly.
+ *
+ * Caching and fail-closed behavior (when built with `USE_WASM=1` / `AS_USE_WASM`):
+ * - When `cache_enabled` is `true` (default), compiled modules and compilation errors are cached
+ *   in the client runtime and looked up in O(1).
+ * - When `cache_enabled` is `false`, each stream aggregation reloads `<module>.wasm` from disk
+ *   (and unpublishes the module if the file was removed).
+ * - If `<module>.wasm` exists on disk (or is cached in failed state) and fails runtime init or
+ *   compilation, execution fails closed with `AEROSPIKE_ERR_UDF` and never falls through to Lua.
+ * - In `USE_WASM=0` disabled builds, client stream aggregation dispatch bypasses WASM and selects
+ *   Lua (direct calls to `mod_wasm` `validate`/`apply_stream` hooks still fail closed).
  *
  * @relates as_config
  */
 typedef struct as_config_wasm_s {
 
 	/**
-	 * Enable caching of compiled WASM modules in the client application.
-	 * Default: true.
+	 * Enable caching of compiled WASM modules (and compilation failures) in the client runtime.
+	 * Default: `true`.
 	 */
 	bool cache_enabled;
 
 	/**
-	 * Directory containing user's .wasm UDF files.
-	 * Empty string falls back to AS_CONFIG_WASM_USER_PATH and lua.user_path.
+	 * Explicit directory containing user `.wasm` UDF files.
+	 * When non-empty, only this directory is searched. When empty, searches
+	 * `AS_CONFIG_WASM_USER_PATH` then `lua.user_path` (never implicit `.`).
 	 */
 	char user_path[AS_CONFIG_PATH_MAX_SIZE];
 
 	/**
-	 * Maximum accepted .wasm module size in bytes (0 uses runtime default).
+	 * Maximum accepted `.wasm` module size in bytes (`0` uses runtime default of 16 MiB).
 	 */
 	size_t max_module_bytes;
 
 	/**
-	 * Per-slot linear memory ceiling in bytes (0 uses runtime default).
+	 * Per-slot Wasm linear memory ceiling in bytes (`0` uses runtime default of 64 MiB).
 	 */
 	size_t slot_memory_limit;
 
 	/**
-	 * Total linear memory budget across all live slots in bytes (0 disables cap).
+	 * Total reserved linear memory budget across all live slots in bytes (`0` disables the cap).
 	 */
 	size_t memory_budget;
 
 	/**
-	 * Maximum registered WASM modules (0 uses runtime default).
+	 * Maximum concurrently published WASM modules (`0` uses runtime default of 64; failed
+	 * registrations may remain tracked in status state beyond this cap).
 	 */
 	size_t max_modules;
 
 	/**
-	 * Epoch preemption ticker interval in milliseconds (0 uses runtime default).
+	 * Wasmtime epoch preemption ticker interval in milliseconds (`0` uses runtime default of 1 ms).
 	 */
 	uint32_t tick_ms;
 
 	/**
-	 * Default client stream call timeout in milliseconds when query total_timeout is 0
-	 * (0 uses client default of 30000 ms).
+	 * Default client-side stream aggregation timeout in milliseconds used when
+	 * `as_policy_query.base.total_timeout` is `0` (`0` uses the client default of 30000 ms).
+	 * The resolved deadline covers module preparation, argument conversion, and guest execution.
 	 */
 	uint32_t call_timeout_ms;
 
@@ -1617,7 +1650,12 @@ as_config_lua_init(as_config_lua* lua)
 }
 
 /**
- * Initialize global WebAssembly module configuration to defaults.
+ * Initialize WebAssembly module configuration to defaults: zeroes all fields and sets
+ * `cache_enabled = true`. Leaves `user_path` empty (enabling `AS_CONFIG_WASM_USER_PATH` ->
+ * `lua.user_path` fallback) and numeric limits `0` (selecting runtime defaults and a 30000 ms
+ * default `call_timeout_ms`).
+ *
+ * @param wasm 	The `as_config_wasm` struct to initialize (must be non-NULL).
  *
  * @relates as_config
  */
